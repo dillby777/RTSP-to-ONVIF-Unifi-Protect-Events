@@ -12,10 +12,6 @@
       elementFormDefault="qualified">
       <xs:element name="GetEventProperties" type="xs:anyType"/>
       <xs:element name="GetEventPropertiesResponse" type="xs:anyType"/>
-      <xs:element name="GetServiceCapabilities" type="xs:anyType"/>
-      <xs:element name="GetServiceCapabilitiesResponse" type="xs:anyType"/>
-      <xs:element name="Subscribe" type="xs:anyType"/>
-      <xs:element name="SubscribeResponse" type="xs:anyType"/>
       <xs:element name="CreatePullPointSubscription" type="xs:anyType"/>
       <xs:element name="CreatePullPointSubscriptionResponse" type="xs:anyType"/>
       <xs:element name="PullMessages" type="xs:anyType"/>
@@ -32,18 +28,6 @@
   </wsdl:message>
   <wsdl:message name="GetEventPropertiesResponse">
     <wsdl:part name="parameters" element="tev:GetEventPropertiesResponse"/>
-  </wsdl:message>
-  <wsdl:message name="GetServiceCapabilitiesRequest">
-    <wsdl:part name="parameters" element="tev:GetServiceCapabilities"/>
-  </wsdl:message>
-  <wsdl:message name="GetServiceCapabilitiesResponse">
-    <wsdl:part name="parameters" element="tev:GetServiceCapabilitiesResponse"/>
-  </wsdl:message>
-  <wsdl:message name="SubscribeRequest">
-    <wsdl:part name="parameters" element="tev:Subscribe"/>
-  </wsdl:message>
-  <wsdl:message name="SubscribeResponse">
-    <wsdl:part name="parameters" element="tev:SubscribeResponse"/>
   </wsdl:message>
   <wsdl:message name="CreatePullPointSubscriptionRequest">
     <wsdl:part name="parameters" element="tev:CreatePullPointSubscription"/>
@@ -75,14 +59,6 @@
       <wsdl:input message="tev:GetEventPropertiesRequest"/>
       <wsdl:output message="tev:GetEventPropertiesResponse"/>
     </wsdl:operation>
-    <wsdl:operation name="GetServiceCapabilities">
-      <wsdl:input message="tev:GetServiceCapabilitiesRequest"/>
-      <wsdl:output message="tev:GetServiceCapabilitiesResponse"/>
-    </wsdl:operation>
-    <wsdl:operation name="Subscribe">
-      <wsdl:input message="tev:SubscribeRequest"/>
-      <wsdl:output message="tev:SubscribeResponse"/>
-    </wsdl:operation>
     <wsdl:operation name="CreatePullPointSubscription">
       <wsdl:input message="tev:CreatePullPointSubscriptionRequest"/>
       <wsdl:output message="tev:CreatePullPointSubscriptionResponse"/>
@@ -102,19 +78,9 @@
   </wsdl:portType>
 
   <wsdl:binding name="EventBinding" type="tev:EventPortType">
-    <soap12:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>
+    <soap12:binding transport="http://schemas.xmlsoap.org/soap/http"/>
     <wsdl:operation name="GetEventProperties">
       <soap12:operation soapAction="http://www.onvif.org/ver10/events/wsdl/GetEventProperties"/>
-      <wsdl:input><soap12:body use="literal"/></wsdl:input>
-      <wsdl:output><soap12:body use="literal"/></wsdl:output>
-    </wsdl:operation>
-    <wsdl:operation name="GetServiceCapabilities">
-      <soap12:operation soapAction="http://www.onvif.org/ver10/events/wsdl/GetServiceCapabilities"/>
-      <wsdl:input><soap12:body use="literal"/></wsdl:input>
-      <wsdl:output><soap12:body use="literal"/></wsdl:output>
-    </wsdl:operation>
-    <wsdl:operation name="Subscribe">
-      <soap12:operation soapAction="http://www.onvif.org/ver10/events/wsdl/Subscribe"/>
       <wsdl:input><soap12:body use="literal"/></wsdl:input>
       <wsdl:output><soap12:body use="literal"/></wsdl:output>
     </wsdl:operation>
@@ -129,12 +95,12 @@
       <wsdl:output><soap12:body use="literal"/></wsdl:output>
     </wsdl:operation>
     <wsdl:operation name="Renew">
-      <soap12:operation soapAction="http://www.onvif.org/ver10/events/wsdl/Renew"/>
+      <soap12:operation soapAction="http://docs.oasis-open.org/wsn/bw-2/PullPoint/RenewRequest"/>
       <wsdl:input><soap12:body use="literal"/></wsdl:input>
       <wsdl:output><soap12:body use="literal"/></wsdl:output>
     </wsdl:operation>
     <wsdl:operation name="Unsubscribe">
-      <soap12:operation soapAction="http://www.onvif.org/ver10/events/wsdl/Unsubscribe"/>
+      <soap12:operation soapAction="http://docs.oasis-open.org/wsn/bw-2/SubscriptionManager/UnsubscribeRequest"/>
       <wsdl:input><soap12:body use="literal"/></wsdl:input>
       <wsdl:output><soap12:body use="literal"/></wsdl:output>
     </wsdl:operation>

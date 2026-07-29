@@ -3,7 +3,6 @@ const argparse = require('argparse');
 const logger = require('simple-node-logger').createSimpleLogger();
 
 const OnvifServer = require('./src/onvif-server');
-const OnvifEventClientPool = require('./src/onvif-event-client-pool');
 const { readAndCheckConfig } = require('./src/config-tools');
 
 
@@ -26,20 +25,18 @@ if (args) {
     }
 
     let config = readAndCheckConfig(logger, args.config)
-    let eventClientPool = new OnvifEventClientPool(logger);
 
     let proxies = {};
-    let servers = [];
     for (let onvifConfig of config.onvif) {
 
-        let server = new OnvifServer(logger, onvifConfig, eventClientPool);
+        let server = new OnvifServer(logger, onvifConfig);
 
         if (server.getHostname()) {
-            servers.push(server);
 
             logger.info('');
             server.startHttpServer();
             server.startDiscovery();
+            server.startEventsRelay();
             if (process.env.DEBUG)
                 server.enableDebugOutput()
 
@@ -55,17 +52,6 @@ if (args) {
             return -1;
         }
     }
-
-    let shutdown = () => {
-        for (let server of servers) {
-            server.close();
-        }
-
-        eventClientPool.closeAll();
-    };
-
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
 
     for (let destinationAddress in proxies) {
         for (let sourcePort in proxies[destinationAddress]) {

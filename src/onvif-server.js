@@ -7,7 +7,60 @@ const fs = require('fs');
 const logger = require('simple-node-logger');
 
 const { getIp4FromMac } = require('./net-tools')
-const OnvifEventService = require('./onvif-event-service');
+const OnvifEventClient = require('./onvif-event-client')
+const { shouldRelayEvent } = require('./event-filters')
+
+const sharedEventClients = new Map();
+
+function getSharedEventClientKey(clientConfig) {
+    return [
+        clientConfig.hostname,
+        clientConfig.port,
+        clientConfig.path,
+        clientConfig.username || '',
+        clientConfig.password || '',
+        clientConfig.https ? 'https' : 'http'
+    ].join('|');
+}
+
+function getSharedEventClient(logger, name, clientConfig) {
+    let key = getSharedEventClientKey(clientConfig);
+
+    let entry = sharedEventClients.get(key);
+    if (!entry) {
+        let client = new OnvifEventClient(logger, name, clientConfig);
+        entry = {
+            client,
+            started: false,
+            consumers: new Map()
+        };
+        sharedEventClients.set(key, entry);
+        logger.info(`EVENTS: ${name} - Created shared source relay client`);
+
+        client.on('event', (evt) => {
+            for (let consumer of entry.consumers.values()) {
+                try {
+                    consumer.onEvent(evt);
+                } catch (err) {
+                    if (consumer.onError)
+                        consumer.onError(err);
+                }
+            }
+        });
+
+        client.on('status', (message) => {
+            for (let consumer of entry.consumers.values()) {
+                try {
+                    consumer.onStatus(message);
+                } catch (err) {
+                    if (consumer.onError)
+                        consumer.onError(err);
+                }
+            }
+        });
+    }
+    return entry;
+}
 
 Date.prototype.stdTimezoneOffset = function () {
     let jan = new Date(this.getFullYear(), 0, 1);
@@ -20,24 +73,13 @@ Date.prototype.isDstObserved = function () {
 }
 
 module.exports = class OnvifServer {
-    constructor(logger, config, eventClientPool) {
+    constructor(logger, config) {
         this.config = config;
         this.logger = logger;
-        this.eventClientPool = eventClientPool;
 
         this.config.hostname = getIp4FromMac(logger, this.config.mac);
         if (!this.config.hostname)
             return -1;
-
-        this.eventService = null;
-        this.eventClient = null;
-        if (this.config.events && this.config.events.enabled) {
-            this.eventService = new OnvifEventService(logger, this.config);
-            if (this.eventClientPool) {
-                this.eventClient = this.eventClientPool.acquire(this.config);
-                this.eventService.attachClient(this.eventClient);
-            }
-        }
 
         this.videoSource = {
             attributes: {
@@ -335,6 +377,143 @@ module.exports = class OnvifServer {
                 }
             }
         };
+
+        this.setupEventsRelay();
+    }
+
+    setupEventsRelay() {
+        let eventConfig = this.config.events || {};
+        this.eventsEnabled = eventConfig.enabled !== false;
+        if (!this.eventsEnabled)
+            return;
+
+        this.eventTopics = new Set();
+        this.eventBuffer = [];
+        this.eventBufferMaxSize = 200;
+        this.eventSeq = 0;
+        this.pullPointSubscriptions = new Map();
+        this.pullPointFallbacks = new Map();
+
+        let clientConfig = {
+            hostname: this.config.target.hostname,
+            port: this.config.events.port || 80,
+            path: this.config.events.path || '/onvif/device_service',
+            username: this.config.events.username,
+            password: this.config.events.password,
+            https: this.config.events.https,
+            retrySeconds: this.config.events.retrySeconds
+        };
+
+        this.eventClientEntry = getSharedEventClient(this.logger, this.config.name, clientConfig);
+        this.eventClient = this.eventClientEntry.client;
+
+        // Keep the consumer id unique per virtual camera instance even if
+        // users duplicate a config block (including uuid) by mistake.
+        this.eventConsumerId = [
+            this.config.uuid || 'nouuid',
+            this.config.name || 'noname',
+            this.config.hostname || 'nohost',
+            this.config.ports && this.config.ports.server || 'noport'
+        ].join('|');
+        this.eventClientEntry.consumers.set(this.eventConsumerId, {
+            onEvent: (evt) => this.onSourceEvent(evt),
+            onStatus: (message) => this.logger.info(`EVENTS: ${this.config.name} - ${message}`),
+            onError: (err) => this.logger.error(`EVENTS: ${this.config.name} - Relay consumer error: ${err.message}`)
+        });
+        this.logger.info(`EVENTS: ${this.config.name} - Shared source relay consumers: ${this.eventClientEntry.consumers.size}`);
+
+        this.subscriptionCleanupInterval = setInterval(() => this.pruneExpiredSubscriptions(), 60 * 1000);
+    }
+
+    startEventsRelay() {
+        if (!this.eventsEnabled)
+            return;
+
+        this.logger.info(`EVENTS: ${this.config.name} - Relaying ONVIF events from ${this.config.target.hostname}:${this.config.events.port || 80}`);
+        if (!this.eventClientEntry.started) {
+            this.eventClientEntry.started = true;
+            this.eventClient.start();
+        }
+    }
+
+    onSourceEvent(evt) {
+        if (!evt)
+            return;
+
+        // Clone incoming event so one virtual camera's normalization/filtering
+        // cannot mutate data observed by other proxies sharing the same source.
+        let normalizedEvent = {
+            ...evt,
+            topic: this.normalizeTopic(evt.topic),
+            source: Array.isArray(evt.source) ? evt.source.map((item) => ({ ...item })) : [],
+            data: Array.isArray(evt.data) ? evt.data.map((item) => ({ ...item })) : []
+        };
+
+        if (process.env.DEBUG) {
+            this.logger.debug(`EVENTS: ${this.config.name} - Source event ${normalizedEvent.topic} source=${JSON.stringify(normalizedEvent.source)} data=${JSON.stringify(normalizedEvent.data)}`);
+        }
+
+        if (!shouldRelayEvent(normalizedEvent, this.config)) {
+            if (process.env.DEBUG)
+                this.logger.debug(`EVENTS: ${this.config.name} - Filtered out ${normalizedEvent.topic} source=${JSON.stringify(normalizedEvent.source)} data=${JSON.stringify(normalizedEvent.data)}`);
+            return;
+        }
+
+        this.eventTopics.add(normalizedEvent.topic);
+
+        this.eventSeq++;
+        this.eventBuffer.push({ id: this.eventSeq, ...normalizedEvent });
+        if (this.eventBuffer.length > this.eventBufferMaxSize)
+            this.eventBuffer.shift();
+
+        if (process.env.DEBUG)
+            this.logger.debug(`EVENTS: ${this.config.name} - ${normalizedEvent.topic} ${JSON.stringify(normalizedEvent.data)}`);
+
+        // Wake up any PullMessages calls that are long-polling for new events.
+        for (let sub of this.pullPointSubscriptions.values()) {
+            if (sub.waiter)
+                sub.waiter();
+        }
+    }
+
+    // Some camera/NVR ONVIF implementations send topics that don't match the
+    // canonical ONVIF topic string (missing namespace prefix, or in Dahua's
+    // case, an outright typo: "CellMotionDetectro" instead of
+    // "CellMotionDetector"). Clients that match on the exact canonical topic
+    // (which is most of them) would silently never see that event otherwise,
+    // so known-bad topics get corrected here. Add to KNOWN_TOPIC_FIXES or
+    // config.events.topicFixes (raw -> canonical) if you hit others.
+    normalizeTopic(rawTopic) {
+        let topic = (rawTopic || '').trim();
+
+        let customFixes = (this.config.events && this.config.events.topicFixes) || {};
+        if (customFixes[topic])
+            return customFixes[topic];
+
+        const KNOWN_TOPIC_FIXES = {
+            'tns1:RuleEngine/CellMotionDetectro/Motion': 'tns1:RuleEngine/CellMotionDetector/Motion',
+            'RuleEngine/CellMotionDetectro/Motion': 'tns1:RuleEngine/CellMotionDetector/Motion'
+        };
+        if (KNOWN_TOPIC_FIXES[topic])
+            return KNOWN_TOPIC_FIXES[topic];
+
+        // Normalize a missing/unexpected namespace prefix to tns1:, which is
+        // what the ONVIF topic set (and most clients) expect.
+        if (!topic.startsWith('tns1:')) {
+            topic = /^[A-Za-z0-9]+:/.test(topic)
+                ? topic.replace(/^[A-Za-z0-9]+:/, 'tns1:')
+                : 'tns1:' + topic;
+        }
+
+        return topic;
+    }
+
+    pruneExpiredSubscriptions() {
+        let now = Date.now();
+        for (let [id, sub] of this.pullPointSubscriptions.entries()) {
+            if (sub.expires < now)
+                this.pullPointSubscriptions.delete(id);
+        }
     }
 
     xmlEscape(value) {
@@ -346,48 +525,35 @@ module.exports = class OnvifServer {
             .replace(/'/g, '&apos;');
     }
 
-    getRequestAction(request, body) {
+    getRequestAction(body) {
         let bodyMatch = body.match(/<(?:\w+:)?Body\b[^>]*>([\s\S]*?)<\/(?:\w+:)?Body>/);
-        if (bodyMatch) {
-            let actionMatch = bodyMatch[1].match(/<(?:(?:\w+):)?([A-Za-z0-9_]+)\b/);
-            if (actionMatch) {
-                return actionMatch[1];
-            }
-        }
-
-        let headerAction = request && request.headers ? (request.headers.soapaction || this.getActionFromContentType(request.headers['content-type'])) : null;
-        if (headerAction) {
-            let normalizedAction = String(headerAction).trim().replace(/^"|"$/g, '');
-            let actionMatch = normalizedAction.match(/([A-Za-z0-9_]+)$/);
-            if (actionMatch) {
-                return actionMatch[1];
-            }
-        }
-
-        // Fallback for clients that provide only WS-Addressing Action in SOAP headers.
-        let wsAddressingAction = this.getRequestValue(body, 'Action');
-        if (wsAddressingAction) {
-            let actionMatch = wsAddressingAction.match(/([A-Za-z0-9_]+)(?:Request)?$/);
-            if (actionMatch) {
-                return actionMatch[1];
-            }
-        }
-
-        return null;
-    }
-
-    getActionFromContentType(contentType) {
-        if (!contentType) {
+        if (!bodyMatch)
             return null;
-        }
 
-        let match = String(contentType).match(/(?:^|;)\s*action="?([^";]+)"?/i);
-        return match ? match[1] : null;
+        let actionMatch = bodyMatch[1].match(/<(?:(?:\w+):)?([A-Za-z0-9_]+)\b/);
+        return actionMatch ? actionMatch[1] : null;
     }
 
     getRequestValue(body, name) {
         let match = body.match(new RegExp(`<(?:\\w+:)?${name}\\b[^>]*>([\\s\\S]*?)</(?:\\w+:)?${name}>`));
         return match ? match[1].trim() : undefined;
+    }
+
+    extractSubscriptionId(body, requestUrl) {
+        let parsedUrl = url.parse(requestUrl || '', true);
+        let queryId = parsedUrl.query && (parsedUrl.query.Sub || parsedUrl.query.sub || parsedUrl.query.subscriptionId || parsedUrl.query.SubscriptionId);
+        if (queryId)
+            return String(queryId);
+
+        let subMatch = (body || '').match(/<(?:\w+:)?Address[^>]*>([\s\S]*?)<\/(?:\w+:)?Address>/i);
+        if (subMatch) {
+            let address = subMatch[1].trim();
+            let match = address.match(/[?&](?:Sub|sub)=(.+?)(?:&|$)/);
+            if (match)
+                return decodeURIComponent(match[1]);
+        }
+
+        return undefined;
     }
 
     readRequestBody(request, callback) {
@@ -398,7 +564,7 @@ module.exports = class OnvifServer {
 
     soapEnvelope(content) {
         return `<?xml version="1.0" encoding="UTF-8"?>
-<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tev="http://www.onvif.org/ver10/events/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" xmlns:wsa="http://www.w3.org/2005/08/addressing">
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tt="http://www.onvif.org/ver10/schema" xmlns:tev="http://www.onvif.org/ver10/events/wsdl" xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wstop="http://docs.oasis-open.org/wsn/t-1" xmlns:tns1="http://www.onvif.org/ver10/topics">
   <s:Body>
 ${content}
   </s:Body>
@@ -451,18 +617,7 @@ ${content}
     }
 
     getServicesResponse() {
-                let eventServiceXml = '';
-                if (this.eventService && this.eventService.isEnabled()) {
-                        let primaryEventsPath = this.eventService.getPrimaryEventsPath();
-                        eventServiceXml = `
-            <tds:Service>
-                <tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>
-                <tds:XAddr>http://${this.config.hostname}:${this.config.ports.server}${primaryEventsPath}</tds:XAddr>
-                <tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>
-            </tds:Service>`;
-                }
-
-                return `    <tds:GetServicesResponse>
+        return `    <tds:GetServicesResponse>
       <tds:Service>
         <tds:Namespace>http://www.onvif.org/ver10/device/wsdl</tds:Namespace>
         <tds:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/device_service</tds:XAddr>
@@ -472,24 +627,17 @@ ${content}
         <tds:Namespace>http://www.onvif.org/ver10/media/wsdl</tds:Namespace>
         <tds:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/media_service</tds:XAddr>
         <tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>
-            </tds:Service>${eventServiceXml}
+      </tds:Service>${this.eventsEnabled ? `
+      <tds:Service>
+        <tds:Namespace>http://www.onvif.org/ver10/events/wsdl</tds:Namespace>
+        <tds:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/events_service</tds:XAddr>
+        <tds:Version><tt:Major>2</tt:Major><tt:Minor>5</tt:Minor></tds:Version>
+      </tds:Service>` : ''}
     </tds:GetServicesResponse>`;
     }
 
     getCapabilitiesResponse() {
-                let eventsCapabilitiesXml = '';
-                if (this.eventService && this.eventService.isEnabled()) {
-                        let primaryEventsPath = this.eventService.getPrimaryEventsPath();
-                        eventsCapabilitiesXml = `
-                <tt:Events>
-                    <tt:XAddr>http://${this.config.hostname}:${this.config.ports.server}${primaryEventsPath}</tt:XAddr>
-                    <tt:WSPullPointSupport>true</tt:WSPullPointSupport>
-                    <tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>
-                    <tt:WSPausableSubscriptionManagerInterfaceSupport>false</tt:WSPausableSubscriptionManagerInterfaceSupport>
-                </tt:Events>`;
-                }
-
-                return `    <tds:GetCapabilitiesResponse>
+        return `    <tds:GetCapabilitiesResponse>
       <tds:Capabilities>
         <tt:Device>
           <tt:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/device_service</tt:XAddr>
@@ -509,7 +657,13 @@ ${content}
         <tt:Media>
           <tt:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/media_service</tt:XAddr>
           <tt:StreamingCapabilities><tt:RTPMulticast>false</tt:RTPMulticast><tt:RTP_TCP>true</tt:RTP_TCP><tt:RTP_RTSP_TCP>true</tt:RTP_RTSP_TCP></tt:StreamingCapabilities>
-                </tt:Media>${eventsCapabilitiesXml}
+        </tt:Media>${this.eventsEnabled ? `
+        <tt:Events>
+          <tt:XAddr>http://${this.config.hostname}:${this.config.ports.server}/onvif/events_service</tt:XAddr>
+          <tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>
+          <tt:WSPullPointSupport>true</tt:WSPullPointSupport>
+          <tt:WSPausableSubscriptionManagerInterfaceSupport>false</tt:WSPausableSubscriptionManagerInterfaceSupport>
+        </tt:Events>` : ''}
       </tds:Capabilities>
     </tds:GetCapabilitiesResponse>`;
     }
@@ -526,10 +680,10 @@ ${content}
     </tds:GetDeviceInformationResponse>`;
     }
 
-    profileXml(profile) {
+    profileXml(profile, wrapperTag = 'trt:Profiles') {
         let token = this.xmlEscape(profile.attributes.token);
         let encoder = profile.VideoEncoderConfiguration;
-        return `      <trt:Profiles token="${token}" fixed="true">
+        return `      <${wrapperTag} token="${token}" fixed="true">
         <tt:Name>${this.xmlEscape(profile.Name)}</tt:Name>
         <tt:VideoSourceConfiguration token="${this.xmlEscape(profile.VideoSourceConfiguration.attributes.token)}">
           <tt:Name>${this.xmlEscape(profile.VideoSourceConfiguration.Name)}</tt:Name>
@@ -547,31 +701,7 @@ ${content}
           <tt:H264><tt:GovLength>${encoder.H264.GovLength}</tt:GovLength><tt:H264Profile>${encoder.H264.H264Profile}</tt:H264Profile></tt:H264>
           <tt:SessionTimeout>${encoder.SessionTimeout}</tt:SessionTimeout>
         </tt:VideoEncoderConfiguration>
-      </trt:Profiles>`;
-    }
-
-    findProfile(profileToken) {
-        return this.profiles.find((profile) => profile.attributes.token === profileToken) || this.profiles[0];
-    }
-
-    findVideoSourceConfiguration(configurationToken) {
-        for (let profile of this.profiles) {
-            if (profile.VideoSourceConfiguration.attributes.token === configurationToken) {
-                return profile.VideoSourceConfiguration;
-            }
-        }
-
-        return this.profiles[0].VideoSourceConfiguration;
-    }
-
-    findVideoEncoderConfiguration(configurationToken) {
-        for (let profile of this.profiles) {
-            if (profile.VideoEncoderConfiguration.attributes.token === configurationToken) {
-                return profile.VideoEncoderConfiguration;
-            }
-        }
-
-        return this.profiles[0].VideoEncoderConfiguration;
+      </${wrapperTag}>`;
     }
 
     getProfilesResponse() {
@@ -581,61 +711,16 @@ ${this.profiles.map((profile) => this.profileXml(profile)).join('\n')}
     }
 
     getProfileResponse(profileToken) {
+        let profile = this.profiles.find((candidate) => candidate.attributes.token === profileToken)
+            || this.profiles[0];
+
+        if (!profile)
+            return `    <trt:GetProfileResponse/>
+`;
+
         return `    <trt:GetProfileResponse>
-${this.profileXml(this.findProfile(profileToken))}
+${this.profileXml(profile, 'trt:Profile')}
     </trt:GetProfileResponse>`;
-    }
-
-    videoSourceConfigurationXml(configuration) {
-        return `      <trt:Configurations token="${this.xmlEscape(configuration.attributes.token)}">
-        <tt:Name>${this.xmlEscape(configuration.Name)}</tt:Name>
-        <tt:UseCount>${configuration.UseCount}</tt:UseCount>
-        <tt:SourceToken>${this.xmlEscape(configuration.SourceToken)}</tt:SourceToken>
-        <tt:Bounds x="0" y="0" width="${configuration.Bounds.attributes.width}" height="${configuration.Bounds.attributes.height}"/>
-      </trt:Configurations>`;
-    }
-
-    getVideoSourceConfigurationsResponse() {
-        return `    <trt:GetVideoSourceConfigurationsResponse>
-${this.profiles.map((profile) => this.videoSourceConfigurationXml(profile.VideoSourceConfiguration)).join('\n')}
-    </trt:GetVideoSourceConfigurationsResponse>`;
-    }
-
-    getVideoSourceConfigurationResponse(configurationToken) {
-        return `    <trt:GetVideoSourceConfigurationResponse>
-${this.videoSourceConfigurationXml(this.findVideoSourceConfiguration(configurationToken))}
-    </trt:GetVideoSourceConfigurationResponse>`;
-    }
-
-    videoEncoderConfigurationXml(configuration) {
-        return `      <trt:Configurations token="${this.xmlEscape(configuration.attributes.token)}">
-        <tt:Name>${this.xmlEscape(configuration.Name)}</tt:Name>
-        <tt:UseCount>${configuration.UseCount}</tt:UseCount>
-        <tt:Encoding>${configuration.Encoding}</tt:Encoding>
-        <tt:Resolution><tt:Width>${configuration.Resolution.Width}</tt:Width><tt:Height>${configuration.Resolution.Height}</tt:Height></tt:Resolution>
-        <tt:Quality>${configuration.Quality}</tt:Quality>
-        <tt:RateControl><tt:FrameRateLimit>${configuration.RateControl.FrameRateLimit}</tt:FrameRateLimit><tt:EncodingInterval>${configuration.RateControl.EncodingInterval}</tt:EncodingInterval><tt:BitrateLimit>${configuration.RateControl.BitrateLimit}</tt:BitrateLimit></tt:RateControl>
-        <tt:H264><tt:GovLength>${configuration.H264.GovLength}</tt:GovLength><tt:H264Profile>${configuration.H264.H264Profile}</tt:H264Profile></tt:H264>
-        <tt:SessionTimeout>${configuration.SessionTimeout}</tt:SessionTimeout>
-      </trt:Configurations>`;
-    }
-
-    getVideoEncoderConfigurationsResponse() {
-        return `    <trt:GetVideoEncoderConfigurationsResponse>
-${this.profiles.map((profile) => this.videoEncoderConfigurationXml(profile.VideoEncoderConfiguration)).join('\n')}
-    </trt:GetVideoEncoderConfigurationsResponse>`;
-    }
-
-    getVideoEncoderConfigurationResponse(configurationToken) {
-        return `    <trt:GetVideoEncoderConfigurationResponse>
-${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configurationToken))}
-    </trt:GetVideoEncoderConfigurationResponse>`;
-    }
-
-    getMediaServiceCapabilitiesResponse() {
-        return `    <trt:GetServiceCapabilitiesResponse>
-      <trt:Capabilities SnapshotUri="true" Rotation="false" VideoSourceMode="false" OSD="false" EXICompression="false" TemporaryOSDText="false" Mask="false"/>
-    </trt:GetServiceCapabilitiesResponse>`;
     }
 
     getVideoSourcesResponse() {
@@ -684,162 +769,287 @@ ${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configura
     </trt:GetStreamUriResponse>`;
     }
 
-        getDnsResponse() {
-                return `    <tds:GetDNSResponse>
-            <tds:DNSInformation>
-                <tt:FromDHCP>true</tt:FromDHCP>
-            </tds:DNSInformation>
-        </tds:GetDNSResponse>`;
+    // ---- Events (PullPoint relay) ----
+
+    getEventPropertiesResponse() {
+        let topics = this.eventTopics && this.eventTopics.size
+            ? Array.from(this.eventTopics)
+            : ['tns1:VideoSource/MotionAlarm', 'tns1:RuleEngine/CellMotionDetector/Motion'];
+
+        let topicXml = topics.map((topic) => {
+            let parts = topic.replace(/^tns1:/, '').split('/').filter(Boolean);
+            return this.buildTopicNode(parts);
+        }).join('\n');
+
+        return `    <tev:GetEventPropertiesResponse>
+      <wsnt:TopicNamespaceLocation>http://www.onvif.org/onvif/ver10/topics/topicns.xml</wsnt:TopicNamespaceLocation>
+      <wstop:TopicSet>
+${topicXml}
+      </wstop:TopicSet>
+      <tev:TopicExpressionDialect>http://docs.oasis-open.org/wsn/t-1/TopicExpression/Concrete</tev:TopicExpressionDialect>
+      <wsnt:MessageContentFilterDialect>http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter</wsnt:MessageContentFilterDialect>
+    </tev:GetEventPropertiesResponse>`;
+    }
+
+    buildTopicNode(parts) {
+        if (parts.length === 0)
+            return '';
+        let [head, ...rest] = parts;
+        if (rest.length === 0)
+            return `        <tns1:${this.xmlEscape(head)}/>`;
+        return `        <tns1:${this.xmlEscape(head)}>\n${this.buildTopicNode(rest)}\n        </tns1:${this.xmlEscape(head)}>`;
+    }
+
+    createPullPointSubscriptionResponse() {
+        let subId = uuid.v4();
+        let now = new Date();
+        let ttlSeconds = 600;
+        let expires = new Date(now.getTime() + ttlSeconds * 1000);
+
+        this.pullPointSubscriptions.set(subId, {
+            created: now.getTime(),
+            expires: expires.getTime(),
+            cursor: this.eventSeq, // only deliver events that arrive after this subscription starts
+            waiter: null
+        });
+
+        let address = `http://${this.config.hostname}:${this.config.ports.server}/onvif/events_service?Sub=${subId}`;
+    // Clients may call back with an absolute address, relative path, or
+    // bare endpoint path. Track common forms so PullMessages can resolve
+    // the correct subscription even when Sub is omitted.
+    this.pullPointFallbacks.set(address, subId);
+    this.pullPointFallbacks.set(`/onvif/events_service?Sub=${subId}`, subId);
+    this.pullPointFallbacks.set('/onvif/events_service', subId);
+
+        return `    <tev:CreatePullPointSubscriptionResponse>
+      <tev:SubscriptionReference>
+        <wsa:Address>${this.xmlEscape(address)}</wsa:Address>
+      </tev:SubscriptionReference>
+      <wsnt:CurrentTime>${now.toISOString()}</wsnt:CurrentTime>
+      <wsnt:TerminationTime>${expires.toISOString()}</wsnt:TerminationTime>
+    </tev:CreatePullPointSubscriptionResponse>`;
+    }
+
+    resolveSubscription(subId) {
+        let normalizedSubId = typeof subId === 'string' ? subId.trim() : '';
+        if (normalizedSubId && this.pullPointSubscriptions.has(normalizedSubId))
+            return { id: normalizedSubId, sub: this.pullPointSubscriptions.get(normalizedSubId) };
+
+        let now = Date.now();
+        let newestId = null;
+        let newest = null;
+        for (let [id, sub] of this.pullPointSubscriptions.entries()) {
+            if (sub.expires <= now)
+                continue;
+            if (!newest || sub.created > newest.created) {
+                newestId = id;
+                newest = sub;
+            }
+        }
+        return newestId ? { id: newestId, sub: newest } : null;
+    }
+
+    resolveSubscriptionByUrl(requestUrl) {
+        if (!requestUrl)
+            return null;
+
+        let parsedUrl = url.parse(requestUrl, true);
+        let candidate = parsedUrl.query && (parsedUrl.query.Sub || parsedUrl.query.sub || parsedUrl.query.subscriptionId || parsedUrl.query.SubscriptionId);
+        if (candidate && this.pullPointSubscriptions.has(String(candidate)))
+            return { id: String(candidate), sub: this.pullPointSubscriptions.get(String(candidate)) };
+
+        let fallbackId = this.pullPointFallbacks.get(requestUrl);
+        if (fallbackId && this.pullPointSubscriptions.has(fallbackId))
+            return { id: fallbackId, sub: this.pullPointSubscriptions.get(fallbackId) };
+
+        // Normalize absolute/relative URL forms and retry fallback lookup.
+        try {
+            let parsed = requestUrl.startsWith('http://') || requestUrl.startsWith('https://')
+                ? url.parse(requestUrl, true)
+                : url.parse(`http://placeholder${requestUrl}`, true);
+            let normalizedWithSub = parsed.query && (parsed.query.Sub || parsed.query.sub)
+                ? `${parsed.pathname}?Sub=${parsed.query.Sub || parsed.query.sub}`
+                : parsed.pathname;
+
+            let normalizedFallbackId = this.pullPointFallbacks.get(normalizedWithSub)
+                || this.pullPointFallbacks.get(parsed.pathname);
+            if (normalizedFallbackId && this.pullPointSubscriptions.has(normalizedFallbackId)) {
+                return { id: normalizedFallbackId, sub: this.pullPointSubscriptions.get(normalizedFallbackId) };
+            }
+        } catch (err) {
+            // Ignore malformed request URLs and continue with active fallback.
         }
 
-        getNetworkInterfacesResponse() {
-                let macAddress = this.xmlEscape(String(this.config.mac || '').toLowerCase());
-                return `    <tds:GetNetworkInterfacesResponse>
-            <tds:NetworkInterfaces token="eth0">
-                <tt:Enabled>true</tt:Enabled>
-                <tt:Info>
-                    <tt:Name>eth0</tt:Name>
-                    <tt:HwAddress>${macAddress}</tt:HwAddress>
-                    <tt:MTU>1500</tt:MTU>
-                </tt:Info>
-                <tt:Link>
-                    <tt:AdminSettings>
-                        <tt:AutoNegotiation>true</tt:AutoNegotiation>
-                        <tt:Speed>1000</tt:Speed>
-                        <tt:Duplex>Full</tt:Duplex>
-                        <tt:InterfaceType>6</tt:InterfaceType>
-                    </tt:AdminSettings>
-                    <tt:OperSettings>
-                        <tt:AutoNegotiation>true</tt:AutoNegotiation>
-                        <tt:Speed>1000</tt:Speed>
-                        <tt:Duplex>Full</tt:Duplex>
-                        <tt:InterfaceType>6</tt:InterfaceType>
-                    </tt:OperSettings>
-                </tt:Link>
-                <tt:IPv4>
-                    <tt:Enabled>true</tt:Enabled>
-                    <tt:Config>
-                        <tt:Manual>
-                            <tt:Address>${this.xmlEscape(this.config.hostname)}</tt:Address>
-                            <tt:PrefixLength>24</tt:PrefixLength>
-                        </tt:Manual>
-                        <tt:DHCP>true</tt:DHCP>
-                    </tt:Config>
-                </tt:IPv4>
-                <tt:IPv6>
-                    <tt:Enabled>false</tt:Enabled>
-                </tt:IPv6>
-            </tds:NetworkInterfaces>
-        </tds:GetNetworkInterfacesResponse>`;
+        let activeSubscriptions = Array.from(this.pullPointSubscriptions.entries())
+            .filter(([, sub]) => sub.expires > Date.now())
+            .sort((a, b) => b[1].created - a[1].created);
+        if (activeSubscriptions.length >= 1)
+            return { id: activeSubscriptions[0][0], sub: activeSubscriptions[0][1] };
+
+        return null;
+    }
+
+    notificationXml(evt) {
+        let sourceItems = (evt.source || []).map((item) =>
+            `            <tt:SimpleItem Name="${this.xmlEscape(item.name)}" Value="${this.xmlEscape(item.value)}"/>`).join('\n');
+        let dataItems = (evt.data || []).map((item) =>
+            `            <tt:SimpleItem Name="${this.xmlEscape(item.name)}" Value="${this.xmlEscape(item.value)}"/>`).join('\n');
+
+        return `      <wsnt:NotificationMessage>
+        <wsnt:Topic Dialect="http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet">${this.xmlEscape(evt.topic)}</wsnt:Topic>
+        <wsnt:Message>
+          <tt:Message UtcTime="${this.xmlEscape(evt.utcTime)}" PropertyOperation="${this.xmlEscape(evt.propertyOperation || 'Changed')}">
+            ${sourceItems ? `<tt:Source>\n${sourceItems}\n            </tt:Source>` : '<tt:Source/>'}
+            ${dataItems ? `<tt:Data>\n${dataItems}\n            </tt:Data>` : '<tt:Data/>'}
+          </tt:Message>
+        </wsnt:Message>
+      </wsnt:NotificationMessage>`;
+    }
+
+    handlePullMessages(body, response, subId, requestUrl) {
+        let resolved = this.resolveSubscription(subId) || this.resolveSubscriptionByUrl(requestUrl);
+        if (!resolved)
+            return this.sendSoapFault(response, 'Unknown or expired PullPoint subscription');
+
+        let { sub } = resolved;
+        let requestedTimeout = this.parseIsoDurationSeconds(this.getRequestValue(body, 'Timeout')) || 20;
+        let messageLimit = parseInt(this.getRequestValue(body, 'MessageLimit'), 10) || 50;
+        let waitSeconds = Math.min(Math.max(requestedTimeout, 1), 60);
+
+        let respondNow = () => {
+            let pending = this.eventBuffer.filter((evt) => evt.id > sub.cursor).slice(0, messageLimit);
+            if (pending.length > 0)
+                sub.cursor = pending[pending.length - 1].id;
+
+            let now = new Date();
+            let terminationTime = new Date(sub.expires);
+            let messagesXml = pending.map((evt) => this.notificationXml(evt)).join('\n');
+
+            this.sendSoapResponse(response, `    <tev:PullMessagesResponse>
+      <wsnt:CurrentTime>${now.toISOString()}</wsnt:CurrentTime>
+      <wsnt:TerminationTime>${terminationTime.toISOString()}</wsnt:TerminationTime>
+${messagesXml}
+    </tev:PullMessagesResponse>`);
+        };
+
+        let hasPending = this.eventBuffer.some((evt) => evt.id > sub.cursor);
+        if (hasPending || !this.eventsEnabled) {
+            return respondNow();
         }
 
-        getScopesResponse() {
-                let safeName = this.xmlEscape(this.config.name);
-                return `    <tds:GetScopesResponse>
-            <tds:Scopes>
-                <tt:ScopeDef>Fixed</tt:ScopeDef>
-                <tt:ScopeItem>onvif://www.onvif.org/type/video_encoder</tt:ScopeItem>
-            </tds:Scopes>
-            <tds:Scopes>
-                <tt:ScopeDef>Fixed</tt:ScopeDef>
-                <tt:ScopeItem>onvif://www.onvif.org/hardware/onvif</tt:ScopeItem>
-            </tds:Scopes>
-            <tds:Scopes>
-                <tt:ScopeDef>Fixed</tt:ScopeDef>
-                <tt:ScopeItem>onvif://www.onvif.org/name/${safeName}</tt:ScopeItem>
-            </tds:Scopes>
-            <tds:Scopes>
-                <tt:ScopeDef>Fixed</tt:ScopeDef>
-                <tt:ScopeItem>onvif://www.onvif.org/location/</tt:ScopeItem>
-            </tds:Scopes>
-        </tds:GetScopesResponse>`;
-        }
+        // Long-poll: wait for either a new event or the requested timeout.
+        let timer = setTimeout(() => {
+            sub.waiter = null;
+            respondNow();
+        }, waitSeconds * 1000);
 
-    async handleOnvifRequest(request, response, requestPath) {
+        sub.waiter = () => {
+            clearTimeout(timer);
+            sub.waiter = null;
+            respondNow();
+        };
+    }
+
+    parseIsoDurationSeconds(duration) {
+        if (!duration)
+            return null;
+        let match = duration.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/);
+        if (!match)
+            return null;
+        let hours = parseInt(match[1] || 0, 10);
+        let minutes = parseInt(match[2] || 0, 10);
+        let seconds = parseFloat(match[3] || 0);
+        return hours * 3600 + minutes * 60 + seconds;
+    }
+
+    renewResponse(body, subId, requestUrl) {
+        let resolved = this.resolveSubscription(subId) || this.resolveSubscriptionByUrl(requestUrl);
+        let ttlSeconds = this.parseIsoDurationSeconds(this.getRequestValue(body, 'TerminationTime')) || 600;
+        let now = new Date();
+        let expires = new Date(now.getTime() + ttlSeconds * 1000);
+
+        if (resolved)
+            resolved.sub.expires = expires.getTime();
+
+        return `    <wsnt:RenewResponse>
+      <wsnt:CurrentTime>${now.toISOString()}</wsnt:CurrentTime>
+      <wsnt:TerminationTime>${expires.toISOString()}</wsnt:TerminationTime>
+    </wsnt:RenewResponse>`;
+    }
+
+    unsubscribeResponse(subId, requestUrl) {
+        let resolved = this.resolveSubscription(subId) || this.resolveSubscriptionByUrl(requestUrl);
+        if (resolved)
+            this.pullPointSubscriptions.delete(resolved.id);
+        return `    <wsnt:UnsubscribeResponse/>`;
+    }
+
+    handleOnvifRequest(request, response, subId) {
         this.readRequestBody(request, (body) => {
-            let action = this.getRequestAction(request, body);
+            let action = this.getRequestAction(body);
             let profileToken = this.getRequestValue(body, 'ProfileToken');
-            let configurationToken = this.getRequestValue(body, 'ConfigurationToken');
-            let soapAction = request.headers.soapaction || '';
+            let resolvedSubId = this.extractSubscriptionId(body, request.url) || subId;
 
             if (process.env.DEBUG) {
-                console.debug(`SERVER: Handling POST on ${url.parse(request.url, true).pathname}`);
-                console.debug(`SERVER: ${body}`);
-                console.debug(`SERVER: Action ${action}`);
+                let pathname = url.parse(request.url, true).pathname;
+                let bodyPreview = (body || '').replace(/\s+/g, ' ').trim();
+                this.logger.debug(`SERVER: ${this.config.name} - Handling POST on ${pathname}`);
+                this.logger.debug(`SERVER: ${this.config.name} - Action ${action || '(none)'}`);
+                this.logger.debug(`SERVER: ${this.config.name} - SOAP body: ${bodyPreview || '(empty)'}`);
             }
 
-            if (this.eventService && this.eventService.isEventsPath(requestPath)) {
-                let eventRequestType = this.eventService.isSubscriptionPath(requestPath) ? 'subscription' : 'service';
-                this.logger.info(`EVENTS: ${this.config.name} request type=${eventRequestType} path=${requestPath} action=${action || '(none)'} soapAction=${soapAction || '(none)'}`);
-            }
-
-            try {
-                if (this.eventService && this.eventService.isEventsPath(requestPath)) {
-                    let eventResponse = this.eventService.handleRequest(action, requestPath, body);
-                    if (eventResponse && typeof eventResponse.then === 'function') {
-                        return eventResponse.then((xml) => this.sendSoapResponse(response, xml)).catch((error) => this.sendSoapFault(response, error.message));
-                    }
-
-                    if (process.env.DEBUG && typeof eventResponse === 'string') {
-                        let preview = eventResponse.replace(/\s+/g, ' ').trim().slice(0, 320);
-                        this.logger.debug(`EVENTS: ${this.config.name} response action=${action || '(none)'} preview=${preview}`);
-                    }
-
-                    return this.sendSoapResponse(response, eventResponse);
-                }
-
-                switch (action) {
-                    case 'GetSystemDateAndTime':
-                        return this.sendSoapResponse(response, this.getSystemDateAndTimeResponse());
-                    case 'GetServices':
-                        return this.sendSoapResponse(response, this.getServicesResponse());
-                    case 'GetCapabilities':
-                        return this.sendSoapResponse(response, this.getCapabilitiesResponse());
-                    case 'GetDeviceInformation':
-                        return this.sendSoapResponse(response, this.getDeviceInformationResponse());
-                    case 'GetProfiles':
-                        return this.sendSoapResponse(response, this.getProfilesResponse());
-                    case 'GetProfile':
-                        return this.sendSoapResponse(response, this.getProfileResponse(profileToken));
-                    case 'GetVideoSources':
-                        return this.sendSoapResponse(response, this.getVideoSourcesResponse());
-                    case 'GetVideoSourceConfigurations':
-                        return this.sendSoapResponse(response, this.getVideoSourceConfigurationsResponse());
-                    case 'GetVideoSourceConfiguration':
-                        return this.sendSoapResponse(response, this.getVideoSourceConfigurationResponse(configurationToken));
-                    case 'GetVideoEncoderConfigurations':
-                        return this.sendSoapResponse(response, this.getVideoEncoderConfigurationsResponse());
-                    case 'GetVideoEncoderConfiguration':
-                        return this.sendSoapResponse(response, this.getVideoEncoderConfigurationResponse(configurationToken));
-                    case 'GetSnapshotUri':
-                        return this.sendSoapResponse(response, this.getSnapshotUriResponse(profileToken));
-                    case 'GetStreamUri':
-                        return this.sendSoapResponse(response, this.getStreamUriResponse(profileToken));
-                    case 'GetServiceCapabilities':
-                        if (requestPath === '/onvif/media_service') {
-                            return this.sendSoapResponse(response, this.getMediaServiceCapabilitiesResponse());
-                        }
-
-                        return this.sendSoapResponse(response, this.getServiceCapabilitiesResponse());
-                    case 'GetDNS':
-                        return this.sendSoapResponse(response, this.getDnsResponse());
-                    case 'GetNetworkInterfaces':
-                        return this.sendSoapResponse(response, this.getNetworkInterfacesResponse());
-                    case 'GetScopes':
-                        return this.sendSoapResponse(response, this.getScopesResponse());
-                    default:
-                        return this.sendSoapFault(response, `Unsupported ONVIF action ${action || '(none)'}`);
-                }
-            } catch (error) {
-                return this.sendSoapFault(response, error.message);
+            switch (action) {
+                case 'GetSystemDateAndTime':
+                    return this.sendSoapResponse(response, this.getSystemDateAndTimeResponse());
+                case 'GetServices':
+                    return this.sendSoapResponse(response, this.getServicesResponse());
+                case 'GetCapabilities':
+                    return this.sendSoapResponse(response, this.getCapabilitiesResponse());
+                case 'GetDeviceInformation':
+                    return this.sendSoapResponse(response, this.getDeviceInformationResponse());
+                case 'GetProfiles':
+                    return this.sendSoapResponse(response, this.getProfilesResponse());
+                case 'GetProfile':
+                    return this.sendSoapResponse(response, this.getProfileResponse(profileToken));
+                case 'GetVideoSources':
+                    return this.sendSoapResponse(response, this.getVideoSourcesResponse());
+                case 'GetSnapshotUri':
+                    return this.sendSoapResponse(response, this.getSnapshotUriResponse(profileToken));
+                case 'GetStreamUri':
+                    return this.sendSoapResponse(response, this.getStreamUriResponse(profileToken));
+                case 'GetEventProperties':
+                    if (!this.eventsEnabled)
+                        return this.sendSoapFault(response, 'Events service is not enabled');
+                    return this.sendSoapResponse(response, this.getEventPropertiesResponse());
+                case 'CreatePullPointSubscription':
+                    if (!this.eventsEnabled)
+                        return this.sendSoapFault(response, 'Events service is not enabled');
+                    return this.sendSoapResponse(response, this.createPullPointSubscriptionResponse());
+                case 'PullMessages':
+                    if (!this.eventsEnabled)
+                        return this.sendSoapFault(response, 'Events service is not enabled');
+                    return this.handlePullMessages(body, response, resolvedSubId, request.url);
+                case 'Renew':
+                    if (!this.eventsEnabled)
+                        return this.sendSoapFault(response, 'Events service is not enabled');
+                    return this.sendSoapResponse(response, this.renewResponse(body, resolvedSubId, request.url));
+                case 'Unsubscribe':
+                    if (!this.eventsEnabled)
+                        return this.sendSoapFault(response, 'Events service is not enabled');
+                    return this.sendSoapResponse(response, this.unsubscribeResponse(resolvedSubId, request.url));
+                default:
+                    return this.sendSoapFault(response, `Unsupported ONVIF action ${action || '(none)'}`);
             }
         });
     }
 
     listen(request, response) {
-        let action = url.parse(request.url, true).pathname;
-        if ((action == '/onvif/device_service' || action == '/onvif/media_service' || (this.eventService && this.eventService.isEventsPath(action))) && request.method == 'POST') {
-            this.handleOnvifRequest(request, response, action);
+        let parsedUrl = url.parse(request.url, true);
+        let action = parsedUrl.pathname;
+        if ((action == '/onvif/device_service' || action == '/onvif/media_service') && request.method == 'POST') {
+            this.handleOnvifRequest(request, response);
+        } else if (action == '/onvif/events_service' && request.method == 'POST') {
+            this.handleOnvifRequest(request, response, parsedUrl.query.Sub);
         } else if (action == '/onvif/device_service' && request.method == 'GET') {
             let xml = fs.readFileSync('./wsdl/device_service.wsdl', 'utf8');
             response.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
@@ -848,10 +1058,8 @@ ${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configura
             let xml = fs.readFileSync('./wsdl/media_service.wsdl', 'utf8');
             response.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
             response.end(xml);
-        } else if ((action == '/onvif/event_service' || action == '/onvif/events_service' || action == '/onvif/event' || action == '/onvif/events') && request.method == 'GET' && this.eventService) {
+        } else if (action == '/onvif/events_service' && request.method == 'GET') {
             let xml = fs.readFileSync('./wsdl/events_service.wsdl', 'utf8');
-            let serviceAddress = `http://${this.config.hostname}:${this.config.ports.server}${this.eventService.getPrimaryEventsPath()}`;
-            xml = xml.replace(/<soap12:address location="[^"]*"\/>/, `<soap12:address location="${serviceAddress}"/>`);
             response.writeHead(200, { 'Content-Type': 'text/xml; charset=utf-8' });
             response.end(xml);
         } else if (action == '/snapshot.png') {
@@ -928,7 +1136,7 @@ ${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configura
                                             onvif://www.onvif.org/name/${this.config.name}
                                             onvif://www.onvif.org/location/
                                         </d:Scopes>
-                                        <d:XAddrs>http://${this.config.hostname}:${this.config.ports.server}/onvif/device_service http://${this.config.hostname}:${this.config.ports.server}/onvif/events_service http://${this.config.hostname}:${this.config.ports.server}/onvif/event_service</d:XAddrs>
+                                        <d:XAddrs>http://${this.config.hostname}:${this.config.ports.server}/onvif/device_service</d:XAddrs>
                                         <d:MetadataVersion>1</d:MetadataVersion>
                                     </d:ProbeMatch>
                                 </d:ProbeMatches>
@@ -937,7 +1145,9 @@ ${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configura
 
                     this.discoveryMessageNo++;
                     let responseBuffer = Buffer.from(response);
-                    return dgram.createSocket('udp4').send(responseBuffer, 0, responseBuffer.length, remote.port, remote.address);
+                    // return dgram.createSocket('udp4').send(responseBuffer, 0, responseBuffer.length, remote.port, remote.address);
+                    const respSock = dgram.createSocket('udp4');
+                    respSock.send(responseBuffer, 0, responseBuffer.length, remote.port, remote.address, () => respSock.close());
                 }
             });
         });
@@ -949,16 +1159,5 @@ ${this.videoEncoderConfigurationXml(this.findVideoEncoderConfiguration(configura
 
     getHostname() {
         return this.config.hostname;
-    }
-
-    close() {
-        if (this.eventService) {
-            this.eventService.close();
-        }
-
-        if (this.eventClientPool && this.eventClient) {
-            this.eventClientPool.release(this.config);
-            this.eventClient = null;
-        }
     }
 };
